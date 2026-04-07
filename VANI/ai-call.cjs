@@ -707,6 +707,64 @@ function setupAICall(server, app) {
     }
   });
 
+  app.post('/scheduled-calls', async (req, res) => {
+    let connection;
+    try {
+      const {
+        phone_number,
+        reason,
+        customer_id,
+        patient_id,
+        // Pre-built ISO timestamp strings generated in the browser's local timezone
+        timestamps: rawTimestamps,
+      } = req.body || {};
+
+      if (!phone_number) {
+        return res.status(400).json({ error: 'phone_number is required' });
+      }
+
+      if (!Array.isArray(rawTimestamps) || rawTimestamps.length === 0) {
+        return res.status(400).json({ error: 'timestamps array is required and must not be empty' });
+      }
+
+      // Parse ISO strings → Date objects. The ISO string from the browser encodes
+      // the exact UTC instant that corresponds to the user's chosen local time,
+      // so no further timezone adjustment is needed.
+      const timestamps = rawTimestamps.map((s) => new Date(s));
+      const invalid = timestamps.some((d) => isNaN(d.getTime()));
+      if (invalid) {
+        return res.status(400).json({ error: 'One or more timestamps are invalid' });
+      }
+
+      connection = await getDbPool().getConnection();
+      for (const ts of timestamps) {
+        await connection.query(
+          `INSERT INTO scheduled_calls (customer_id, patient_id, phone_number, scheduled_time, reason, status)
+           VALUES (?, ?, ?, ?, ?, 'pending')`,
+          [
+            customer_id ?? null,
+            patient_id ?? null,
+            phone_number,
+            ts,
+            reason ?? null,
+          ],
+        );
+      }
+
+      return res.status(201).json({
+        success: true,
+        scheduledCount: timestamps.length,
+        message: `${timestamps.length} call(s) scheduled successfully`,
+      });
+    } catch (error) {
+      console.error('[POST /scheduled-calls]', error);
+      return res.status(500).json({ error: 'Database operation failed.' });
+    } finally {
+      if (connection) connection.release();
+
+    }
+  });
+
   app.get('/scheduled-calls', (req, res) => {
     const reportsDir = path.join(__dirname, 'reports', 'finance');
     if (!fs.existsSync(reportsDir)) return res.json({ scheduled_calls: [] });

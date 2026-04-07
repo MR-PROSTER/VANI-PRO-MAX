@@ -1,9 +1,9 @@
 "use client";
 
-import { ArrowLeft, ArrowRight, Info, Video } from "lucide-react";
+import { ArrowLeft, ArrowRight, CalendarPlus, Info, Loader2, Video, X } from "lucide-react";
 import Image from "next/image";
 import { useRouter } from "next/navigation";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 type CallsSchedulingPageData = Awaited<
   ReturnType<typeof import("@/lib/services/callscheduling.service").getCallsSchedulingPageData>
@@ -70,6 +70,472 @@ const SummaryCard = ({
   </div>
 );
 
+/* ─────────────────────────────────────────────────────────────────────────── */
+/*  Schedule Call Modal                                                         */
+/* ─────────────────────────────────────────────────────────────────────────── */
+
+type ScheduleForm = {
+  phone_number: string;
+  reason: string;
+  startDate: string;
+  endDate: string;
+  scheduledHour: string;
+  scheduledMinute: string;
+  recurrence: "daily" | "alternate";
+};
+
+const DEFAULT_FORM: ScheduleForm = {
+  phone_number: "",
+  reason: "",
+  startDate: new Date().toISOString().slice(0, 10),
+  endDate: new Date().toISOString().slice(0, 10),
+  scheduledHour: "9",
+  scheduledMinute: "0",
+  recurrence: "daily",
+};
+
+const ScheduleCallModal = ({
+  open,
+  onClose,
+  onSuccess,
+}: {
+  open: boolean;
+  onClose: () => void;
+  onSuccess: () => void;
+}) => {
+  const [mode, setMode] = useState<"existing" | "new">("existing");
+  const [form, setForm] = useState<ScheduleForm>(DEFAULT_FORM);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const backdropRef = useRef<HTMLDivElement>(null);
+
+  // Customer state
+  const [customers, setCustomers] = useState<any[]>([]);
+  const [selectedCustomerId, setSelectedCustomerId] = useState<number | "">("");
+  const [newCustomer, setNewCustomer] = useState({
+    name: "",
+    loan_account_number: "",
+    outstanding_amount: "",
+    due_date: "",
+  });
+
+  useEffect(() => {
+    if (open) {
+      fetch("/api/entities?domain=finance")
+        .then((res) => res.json())
+        .then((data) => setCustomers(data.data || []))
+        .catch((err) => console.error("Failed to fetch customers:", err));
+    } else {
+      // Reset form when closed
+      setForm(DEFAULT_FORM);
+      setMode("existing");
+      setSelectedCustomerId("");
+      setNewCustomer({
+        name: "",
+        loan_account_number: "",
+        outstanding_amount: "",
+        due_date: "",
+      });
+      setError(null);
+    }
+  }, [open]);
+
+  const set = <K extends keyof ScheduleForm>(key: K, value: ScheduleForm[K]) =>
+    setForm((prev) => ({ ...prev, [key]: value }));
+
+  const setCustomerField = (key: string, value: string) =>
+    setNewCustomer((prev) => ({ ...prev, [key]: value }));
+
+  // Generate local-time timestamps from the form values.
+  // Using new Date(y, m, d, h, min) which uses the BROWSER's local timezone,
+  // so what the user sees is exactly what gets stored.
+  const computedTimestamps = useMemo(() => {
+    const [sy, sm, sd] = form.startDate.split("-").map(Number);
+    const [ey, em, ed] = form.endDate.split("-").map(Number);
+    const hour = Number(form.scheduledHour);
+    const minute = Number(form.scheduledMinute);
+    if (!sy || !ey) return [];
+    const end = new Date(ey, em - 1, ed, hour, minute, 0, 0);
+    const timestamps: Date[] = [];
+    const cursor = new Date(sy, sm - 1, sd, hour, minute, 0, 0);
+    while (cursor <= end) {
+      timestamps.push(new Date(cursor));
+      cursor.setDate(cursor.getDate() + (form.recurrence === "alternate" ? 2 : 1));
+    }
+    return timestamps;
+  }, [form.startDate, form.endDate, form.scheduledHour, form.scheduledMinute, form.recurrence]);
+
+  const computedDates = useMemo(
+    () => computedTimestamps.map((d) =>
+      d.toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })
+    ),
+    [computedTimestamps],
+  );
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setLoading(true);
+    
+    try {
+      let finalCustomerId: number | undefined = undefined;
+
+      if (mode === "new") {
+        if (!newCustomer.name || !newCustomer.loan_account_number) {
+          throw new Error("Name and Loan Account Number are required for new customers.");
+        }
+        
+        const custRes = await fetch("/customers", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: newCustomer.name,
+            phone_number: form.phone_number,
+            loan_account_number: newCustomer.loan_account_number,
+            outstanding_amount: newCustomer.outstanding_amount ? Number(newCustomer.outstanding_amount) : undefined,
+            due_date: newCustomer.due_date || undefined,
+          }),
+        });
+        
+        const custJson = await custRes.json();
+        if (!custRes.ok) throw new Error(custJson.error ?? "Failed to create customer");
+        finalCustomerId = custJson.id;
+      } else {
+        if (!selectedCustomerId) {
+           throw new Error("Please select an existing customer.");
+        }
+        finalCustomerId = Number(selectedCustomerId);
+      }
+
+      // Send pre-built ISO timestamps generated in browser local time
+      const res = await fetch("/scheduled-calls", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          phone_number: form.phone_number,
+          reason: form.reason,
+          customer_id: finalCustomerId,
+          // ISO strings created by the browser — timezone is already baked in
+          timestamps: computedTimestamps.map((d) => d.toISOString()),
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error ?? "Failed to schedule calls");
+      
+      onSuccess();
+      onClose();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Unknown error");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCustomerSelect = (custId: string) => {
+    setSelectedCustomerId(Number(custId));
+    const selected = customers.find((c) => String(c.id) === custId);
+    if (selected && selected.phone_number) {
+      set("phone_number", selected.phone_number);
+    }
+  };
+
+  if (!open) return null;
+
+  return (
+    <div
+      ref={backdropRef}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm"
+      onClick={(e) => {
+        if (e.target === backdropRef.current) onClose();
+      }}
+    >
+      <div className="relative w-full max-w-xl mx-4 max-h-[90vh] flex flex-col rounded-[28px] border border-[#232323] bg-[radial-gradient(circle_at_top,rgba(37,99,235,0.11),transparent_50%),#0d0d0d] shadow-[0_32px_80px_rgba(0,0,0,0.6)] text-white overflow-hidden">
+        {/* Header */}
+        <div className="shrink-0 flex items-center justify-between px-6 pt-6 pb-4 border-b border-[#1a1a1a]">
+          <div>
+            <p className="text-xs uppercase tracking-[0.4em] text-[#666]">New Recurring Entry</p>
+            <h2 className="mt-1 text-xl font-semibold">Schedule a Call</h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="flex h-9 w-9 items-center justify-center rounded-xl border border-[#222] bg-[#111] text-[#888] transition-colors hover:text-white"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="overflow-y-auto px-6 py-5">
+          <form onSubmit={handleSubmit} className="space-y-5">
+            
+            {/* Mode toggle */}
+            <div>
+              <div className="flex gap-2 rounded-xl border border-[#222] bg-[#111] p-1">
+                {(["existing", "new"] as const).map((opt) => (
+                  <button
+                    key={opt}
+                    type="button"
+                    onClick={() => setMode(opt)}
+                    className={`flex-1 rounded-lg py-2.5 text-xs font-semibold uppercase tracking-[0.25em] transition-all duration-200 ${
+                      mode === opt
+                        ? "bg-[#2563eb] text-white shadow-[0_4px_16px_rgba(37,99,235,0.3)]"
+                        : "text-[#888] hover:text-white"
+                    }`}
+                  >
+                    {opt === "existing" ? "Existing Customer" : "Add New Customer"}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Customer Details */}
+            {mode === "existing" ? (
+              <div>
+                <label className="block text-xs uppercase tracking-[0.3em] text-[#666] mb-2">
+                  Select Customer<span className="text-rose-500 ml-0.5">*</span>
+                </label>
+                <select
+                  required
+                  value={selectedCustomerId}
+                  onChange={(e) => handleCustomerSelect(e.target.value)}
+                  className="w-full rounded-xl border border-[#222] bg-[#111] px-4 py-3 text-sm text-white outline-none focus:border-[#2563eb] transition-colors appearance-none"
+                >
+                  <option value="" disabled>-- Choose a customer --</option>
+                  {customers.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} {c.phone_number ? `(${c.phone_number})` : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-3 p-4 rounded-xl border border-[#222] bg-[#111]/50">
+                <div className="col-span-2">
+                  <label className="block text-[10px] uppercase tracking-[0.2em] text-[#666] mb-1">
+                    Customer Name<span className="text-rose-500 ml-0.5">*</span>
+                  </label>
+                  <input
+                    required
+                    type="text"
+                    value={newCustomer.name}
+                    onChange={(e) => setCustomerField("name", e.target.value)}
+                    placeholder="John Doe"
+                    className="w-full rounded-lg border border-[#222] bg-[#1a1a1a] px-3 py-2 text-sm text-white outline-none focus:border-[#2563eb]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] uppercase tracking-[0.2em] text-[#666] mb-1">
+                    Loan Account<span className="text-rose-500 ml-0.5">*</span>
+                  </label>
+                  <input
+                    required
+                    type="text"
+                    value={newCustomer.loan_account_number}
+                    onChange={(e) => setCustomerField("loan_account_number", e.target.value)}
+                    placeholder="LN-XXXX"
+                    className="w-full rounded-lg border border-[#222] bg-[#1a1a1a] px-3 py-2 text-sm text-white outline-none focus:border-[#2563eb]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] uppercase tracking-[0.2em] text-[#666] mb-1">
+                    Outstanding Amount
+                  </label>
+                  <input
+                    type="number"
+                    value={newCustomer.outstanding_amount}
+                    onChange={(e) => setCustomerField("outstanding_amount", e.target.value)}
+                    placeholder="e.g. 50000"
+                    className="w-full rounded-lg border border-[#222] bg-[#1a1a1a] px-3 py-2 text-sm text-white outline-none focus:border-[#2563eb]"
+                  />
+                </div>
+                <div className="col-span-2">
+                  <label className="block text-[10px] uppercase tracking-[0.2em] text-[#666] mb-1">
+                    Due Date
+                  </label>
+                  <input
+                    type="date"
+                    value={newCustomer.due_date}
+                    onChange={(e) => setCustomerField("due_date", e.target.value)}
+                    className="w-full rounded-lg border border-[#222] bg-[#1a1a1a] px-3 py-2 text-sm text-white outline-none focus:border-[#2563eb] scheme-dark"
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Phone */}
+            <div>
+              <label className="block text-xs uppercase tracking-[0.3em] text-[#666] mb-2">
+                Phone Number<span className="text-rose-500 ml-0.5">*</span>
+              </label>
+              <input
+                required
+                type="tel"
+                value={form.phone_number}
+                onChange={(e) => set("phone_number", e.target.value)}
+                placeholder="+91 98765 43210"
+                className="w-full rounded-xl border border-[#222] bg-[#111] px-4 py-3 text-sm text-white placeholder-[#444] outline-none focus:border-[#2563eb] transition-colors"
+                title={mode === "existing" ? "You can update the phone number for this specific call batch if needed." : ""}
+              />
+              {mode === "existing" && form.phone_number && (
+                <p className="mt-1 text-[10px] text-[#555]">
+                  Updating this only affects the newly scheduled calls, not the customer profile.
+                </p>
+              )}
+            </div>
+
+            {/* Date range */}
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs uppercase tracking-[0.3em] text-[#666] mb-2">
+                  Start Date<span className="text-rose-500 ml-0.5">*</span>
+                </label>
+                <input
+                  required
+                  type="date"
+                  value={form.startDate}
+                  onChange={(e) => set("startDate", e.target.value)}
+                  className="w-full rounded-xl border border-[#222] bg-[#111] px-4 py-3 text-sm text-white outline-none focus:border-[#2563eb] transition-colors [color-scheme:dark]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs uppercase tracking-[0.3em] text-[#666] mb-2">
+                  End Date<span className="text-rose-500 ml-0.5">*</span>
+                </label>
+                <input
+                  required
+                  type="date"
+                  value={form.endDate}
+                  min={form.startDate}
+                  onChange={(e) => set("endDate", e.target.value)}
+                  className="w-full rounded-xl border border-[#222] bg-[#111] px-4 py-3 text-sm text-white outline-none focus:border-[#2563eb] transition-colors [color-scheme:dark]"
+                />
+              </div>
+            </div>
+
+            {/* Time */}
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs uppercase tracking-[0.3em] text-[#666] mb-2">Hour (0–23)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={23}
+                  value={form.scheduledHour}
+                  onChange={(e) => set("scheduledHour", e.target.value)}
+                  className="w-full rounded-xl border border-[#222] bg-[#111] px-4 py-3 text-sm text-white outline-none focus:border-[#2563eb] transition-colors"
+                />
+              </div>
+              <div>
+                <label className="block text-xs uppercase tracking-[0.3em] text-[#666] mb-2">Minute (0–59)</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={59}
+                  value={form.scheduledMinute}
+                  onChange={(e) => set("scheduledMinute", e.target.value)}
+                  className="w-full rounded-xl border border-[#222] bg-[#111] px-4 py-3 text-sm text-white outline-none focus:border-[#2563eb] transition-colors"
+                />
+              </div>
+            </div>
+
+            {/* Recurrence toggle */}
+            <div>
+              <label className="block text-xs uppercase tracking-[0.3em] text-[#666] mb-2">Recurrence</label>
+              <div className="flex gap-2 rounded-xl border border-[#222] bg-[#111] p-1">
+                {(["daily", "alternate"] as const).map((opt) => (
+                  <button
+                    key={opt}
+                    type="button"
+                    onClick={() => set("recurrence", opt)}
+                    className={`flex-1 rounded-lg py-2.5 text-xs font-semibold uppercase tracking-[0.25em] transition-all duration-200 ${
+                      form.recurrence === opt
+                        ? "bg-[#2563eb] text-white shadow-[0_4px_16px_rgba(37,99,235,0.3)]"
+                        : "text-[#888] hover:text-white"
+                    }`}
+                  >
+                    {opt === "daily" ? "Every Day" : "Alternate Days"}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Preview */}
+            {computedDates.length > 0 && (
+              <div className="rounded-xl border border-[#1c1c1c] bg-[#0a0a0a] px-4 py-3">
+                <p className="text-xs uppercase tracking-[0.28em] text-[#555] mb-2">
+                  Preview — {computedDates.length} call{computedDates.length !== 1 ? "s" : ""}
+                </p>
+                <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pr-1">
+                  {computedDates.map((d) => (
+                    <span
+                      key={d}
+                      className="rounded-full border border-[#2a2a2a] bg-[#141414] px-2.5 py-1 text-xs text-[#bbb]"
+                    >
+                      {d}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Reason */}
+            <div>
+              <label className="block text-xs uppercase tracking-[0.3em] text-[#666] mb-2">Reason / Notes</label>
+              <textarea
+                value={form.reason}
+                onChange={(e) => set("reason", e.target.value)}
+                placeholder="e.g. Follow-up on overdue EMI payment…"
+                rows={3}
+                className="w-full resize-none rounded-xl border border-[#222] bg-[#111] px-4 py-3 text-sm text-white placeholder-[#444] outline-none focus:border-[#2563eb] transition-colors"
+              />
+            </div>
+
+            {/* Error */}
+            {error && (
+              <p className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-300">
+                {error}
+              </p>
+            )}
+
+            {/* Actions */}
+            <div className="flex gap-3 pt-1">
+              <button
+                type="button"
+                onClick={onClose}
+                className="flex-1 rounded-xl border border-[#222] bg-[#111] py-3 text-sm font-semibold text-[#888] transition-colors hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={loading || computedDates.length === 0}
+                className="flex-1 flex items-center justify-center gap-2 rounded-xl bg-[linear-gradient(135deg,#2563eb,#1d4ed8)] py-3 text-sm font-semibold shadow-[0_8px_24px_rgba(37,99,235,0.3)] transition-all duration-200 hover:scale-[1.02] disabled:opacity-50 disabled:cursor-not-allowed disabled:hover:scale-100"
+              >
+                {loading ? (
+                  <>
+                    <Loader2 size={15} className="animate-spin" />
+                    Saving…
+                  </>
+                ) : (
+                  <>
+                    <CalendarPlus size={15} />
+                    Schedule {computedDates.length > 0 ? `${computedDates.length} Call${computedDates.length !== 1 ? "s" : ""}` : "Calls"}
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ─────────────────────────────────────────────────────────────────────────── */
+/*  Main Page Client                                                            */
+/* ─────────────────────────────────────────────────────────────────────────── */
+
 const ScheduledCallsPageClient = ({ data }: { data: CallsSchedulingPageData }) => {
   const router = useRouter();
   const [expanded, setExpanded] = useState(false);
@@ -77,6 +543,8 @@ const ScheduledCallsPageClient = ({ data }: { data: CallsSchedulingPageData }) =
   const [selectedCallId, setSelectedCallId] = useState<number | null>(
     data.upcomingCalls[0]?.id ?? data.pastCalls[0]?.id ?? null,
   );
+  const [modalOpen, setModalOpen] = useState(false);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const selectedCalls = tab === "upcoming" ? data.upcomingCalls : data.pastCalls;
   const activeCall = useMemo(
@@ -105,8 +573,15 @@ const ScheduledCallsPageClient = ({ data }: { data: CallsSchedulingPageData }) =
     router.push(`/call?${params.toString()}`);
   };
 
+  const handleScheduleSuccess = () => {
+    setSuccessMsg("Call(s) scheduled successfully!");
+    setTimeout(() => setSuccessMsg(null), 4000);
+    router.refresh();
+  };
+
   return (
     <div className="min-h-screen w-full bg-[#050505] font-oxanium text-white">
+      {/* ── Header ─────────────────────────────────────────────────────────── */}
       <div className="flex w-full items-center justify-center gap-4 px-6 pb-2 pt-6">
         <div className="flex w-1/3 items-center justify-start">
           <div>
@@ -116,6 +591,16 @@ const ScheduledCallsPageClient = ({ data }: { data: CallsSchedulingPageData }) =
         </div>
         <div className="w-1/3" />
         <div className="flex w-1/3 items-center justify-end gap-3">
+          {/* ── Schedule New Call button ─────────────────────────────────── */}
+          <button
+            id="schedule-call-btn"
+            onClick={() => setModalOpen(true)}
+            className="flex items-center gap-2 rounded-2xl border border-[#2563eb]/40 bg-[linear-gradient(135deg,rgba(37,99,235,0.18),rgba(29,78,216,0.12))] px-5 py-3 text-sm font-semibold text-[#93bbfc] shadow-[0_4px_20px_rgba(37,99,235,0.15)] transition-all duration-200 hover:border-[#2563eb]/70 hover:bg-[linear-gradient(135deg,rgba(37,99,235,0.28),rgba(29,78,216,0.22))] hover:text-white hover:shadow-[0_6px_24px_rgba(37,99,235,0.25)] hover:scale-[1.02]"
+          >
+            <CalendarPlus size={16} />
+            Schedule Call
+          </button>
+
           <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-[#1d1d1d] bg-[#0d0d0d] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]">
             <ArrowLeft size={20} className="text-[#f4f4f4]" />
           </div>
@@ -125,12 +610,22 @@ const ScheduledCallsPageClient = ({ data }: { data: CallsSchedulingPageData }) =
         </div>
       </div>
 
+      {/* ── Success toast ───────────────────────────────────────────────────── */}
+      {successMsg && (
+        <div className="mx-6 mt-3 flex items-center gap-3 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 px-5 py-3 text-sm text-emerald-300">
+          <div className="h-2 w-2 rounded-full bg-emerald-400" />
+          {successMsg}
+        </div>
+      )}
+
+      {/* ── Week summary grid ───────────────────────────────────────────────── */}
       <div className="grid w-full grid-cols-2 gap-4 px-6 py-4 md:grid-cols-3 xl:grid-cols-7">
         {data.weekSummary.map((day) => (
           <SummaryCard key={day.day} {...day} />
         ))}
       </div>
 
+      {/* ── Tab bar + view details ──────────────────────────────────────────── */}
       <div className="flex w-full flex-col gap-4 px-6 py-4 lg:flex-row lg:items-center lg:justify-between">
         <div className="flex w-full items-center justify-start gap-3">
           <button
@@ -176,6 +671,7 @@ const ScheduledCallsPageClient = ({ data }: { data: CallsSchedulingPageData }) =
         </div>
       </div>
 
+      {/* ── Calls list + detail panel ───────────────────────────────────────── */}
       <div className="flex w-full flex-col gap-4 px-6 py-2 xl:flex-row overflow-x-hidden">
         <div
           className={`${
@@ -262,7 +758,7 @@ const ScheduledCallsPageClient = ({ data }: { data: CallsSchedulingPageData }) =
           } flex transition-all duration-700 ${expanded ? "opacity-100" : "pointer-events-none opacity-0"}`}
         >
           {activeCall ? (
-            <div className="w-full rounded-[28px] border border-[#171717] bg-[radial-gradient(circle_at_top,_rgba(37,99,235,0.09),_transparent_45%),#0d0d0d] p-6 text-white shadow-[0_20px_70px_rgba(0,0,0,0.35)]">
+            <div className="w-full rounded-[28px] border border-[#171717] bg-[radial-gradient(circle_at_top,rgba(37,99,235,0.09),transparent_45%),#0d0d0d] p-6 text-white shadow-[0_20px_70px_rgba(0,0,0,0.35)]">
               <div className="flex items-start justify-between gap-4">
                 <div>
                   <p className="text-xs uppercase tracking-[0.35em] text-[#7a7a7a]">Selected Profile</p>
@@ -338,6 +834,7 @@ const ScheduledCallsPageClient = ({ data }: { data: CallsSchedulingPageData }) =
         </div>
       </div>
 
+      {/* ── Bottom stats ────────────────────────────────────────────────────── */}
       <div className="flex w-full gap-4 px-6 pb-8 pt-4">
         <div className="flex w-full items-center justify-center gap-4">
           <div className="grid w-full grid-cols-1 gap-4 rounded-[28px] border border-[#171717] bg-[#0b0b0b] p-6 text-white md:grid-cols-3">
@@ -358,6 +855,13 @@ const ScheduledCallsPageClient = ({ data }: { data: CallsSchedulingPageData }) =
           </div>
         </div>
       </div>
+
+      {/* ── Schedule Call Modal ─────────────────────────────────────────────── */}
+      <ScheduleCallModal
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        onSuccess={handleScheduleSuccess}
+      />
     </div>
   );
 };

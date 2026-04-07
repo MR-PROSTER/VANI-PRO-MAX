@@ -1,4 +1,4 @@
-import { query, queryOne } from "../db";
+import { execute, query, queryOne } from "../db";
 
 export type DashboardDomain = "all" | "healthcare" | "finance";
 
@@ -67,6 +67,28 @@ interface DbUser {
 export const getAllUsers = async (): Promise<DbUser[]> => {
   return query<DbUser>(`SELECT * FROM users ORDER BY created_at ASC`);
 };
+
+/**
+ * Called on every login. Inserts a new row if the email doesn't exist yet,
+ * or updates the name if it does. password_hash is left NULL (Clerk manages auth).
+ * Default role is 'bank_agent' — gets updated to 'doctor' if the user picks healthcare.
+ */
+export const upsertUserFromClerk = async (email: string, name: string): Promise<DbUser | null> => {
+  await execute(
+    `INSERT INTO users (name, email, password_hash, role)
+     VALUES (?, ?, NULL, 'bank_agent')
+     ON DUPLICATE KEY UPDATE name = VALUES(name)`,
+    name,
+    email,
+  );
+  return queryOne<DbUser>(`SELECT * FROM users WHERE email = ?`, email);
+};
+
+/** Updates the role column for the given email when the user picks a domain. */
+export const updateUserRole = async (email: string, role: "doctor" | "bank_agent"): Promise<void> => {
+  await execute(`UPDATE users SET role = ? WHERE email = ?`, role, email);
+};
+
 
 export const getUsersByRole = async (role?: "doctor" | "bank_agent" | "admin"): Promise<DbUser[]> => {
   if (role) {
