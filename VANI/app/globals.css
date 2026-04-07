@@ -1,0 +1,48 @@
+@import "tailwindcss";
+
+:root {
+  --background: #ffffff;
+  --foreground: #171717;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #0a0a0a;
+    --foreground: #ededed;
+  }
+}
+
+@theme {
+  --font-oxanium: var(--font-oxanium);
+  --font-outfit: var(--font-outfit);
+  --font-lexend: var(--font-lexend);
+  --font-quantico: var(--font-quantico);
+}
+
+@layer utilities {
+  .font-oxanium {
+    font-family: var(--font-oxanium);
+  }
+  .font-outfit {
+    font-family: var(--font-outfit);
+  }
+  .font-lexend {
+    font-family: var(--font-lexend);
+  }
+  .font-quantico {
+    font-family: var(--font-quantico);
+  }
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-lexend), var(--font-outfit), var(--font-oxanium);
+}
